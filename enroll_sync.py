@@ -1689,7 +1689,8 @@ def setup_style():
     s.configure('Card.TCheckbutton', background='white', foreground=INK, font=FN, indicatorbackground='white', indicatorforeground=INK, focuscolor='white', indicatorsize=17, indicatormargin=(0, 0, 8, 0))
     s.map('Card.TCheckbutton', background=[('active', 'white')], indicatorbackground=[('selected', RED), ('!selected', 'white')], indicatorforeground=[('selected', 'white')])
     s.configure('Treeview', rowheight=24, fieldbackground='white', background='white', bordercolor=LINE, font=('Segoe UI', 9))
-    s.configure('Treeview.Heading', font=FB, background='#f1f1f1', foreground=INK, relief='flat', padding=(6, 5))
+    s.configure('Treeview.Heading', font=FB, background=RED, foreground='white', relief='flat', padding=(6, 5))
+    s.map('Treeview.Heading', background=[('active', RED_D), ('pressed', RED_D)], foreground=[('active', 'white')])
     s.map('Treeview', background=[('selected', '#fde3e5')], foreground=[('selected', INK)])
     s.configure('Vertical.TScrollbar', background='#c9c9c9', troughcolor=BG, bordercolor=BG, lightcolor='#c9c9c9', darkcolor='#c9c9c9', arrowcolor=INK, gripcount=0)
 
@@ -2326,8 +2327,8 @@ def show_backup(_e=None):
     try: rows = query_backup(qs.get(), qf.get())
     except Exception as e: qinfo.set(f'backup database: {e}'); return
     bk.delete(*bk.get_children())
-    for r in rows[:3000]: bk.insert('', 'end', iid=str(r[0]), values=r)
-    qinfo.set(f'{len(rows)} employees' + ('  (first 3000 shown - the Excel file has all)' if len(rows) > 3000 else ''))
+    for r in rows: bk.insert('', 'end', iid=str(r[0]), values=r)
+    qinfo.set(f'Total {len(rows):,} employees   |   RFID card {sum(1 for r in rows if r[2]):,}   |   Face {sum(1 for r in rows if r[4] == "Yes"):,}   |   Fingerprints {sum(1 for r in rows if r[3]):,}')
 
 
 def clear_backup():
@@ -2383,9 +2384,9 @@ bk = ttk.Treeview(bw, columns=[c[0] for c in bcols], show='headings', height=7, 
 for k, t, w in bcols: bk.heading(k, text=t); bk.column(k, width=w, anchor='w')
 bsc = ttk.Scrollbar(bw, orient='vertical', command=bk.yview); bk.configure(yscrollcommand=bsc.set); bk.pack(side='left', fill='x', expand=True); bsc.pack(side='right', fill='y')
 trb = tk.Frame(s1, bg='white'); trb.pack(fill='x', pady=(8, 0))
-lbl(trb, 'Transfer the selected employees to', fg=INK).pack(side='left'); ttk.Combobox(trb, textvariable=qto, width=44, state='readonly', postcommand=lambda: qto_cb.config(values=list(transfer_choices()))).pack(side='left', padx=8)
+lbl(trb, 'Transfer the selected employees to', fg=INK).pack(side='left'); ttk.Combobox(trb, textvariable=qto, width=28, state='readonly', postcommand=lambda: qto_cb.config(values=list(transfer_choices()))).pack(side='left', padx=8)
 qto_cb = trb.winfo_children()[-1]
-tk.Checkbutton(trb, text='Overwrite if already on the machine', variable=qow, bg='white', activebackground='white', fg=MUTED, font=FN, bd=0, highlightthickness=0).pack(side='left', padx=8)
+tk.Checkbutton(trb, text='Overwrite if there', variable=qow, bg='white', activebackground='white', fg=MUTED, font=FN, bd=0, highlightthickness=0).pack(side='left', padx=8)
 ttk.Button(trb, text='Select all', command=lambda: bk.selection_set(bk.get_children())).pack(side='left', padx=(4, 0)); ttk.Button(trb, text='Transfer selected', style='Primary.TButton', command=transfer_selected).pack(side='left', padx=8)
 tk.Label(s1, textvariable=qtr, bg='white', fg=INK, font=FN, justify='left', wraplength=980).pack(anchor='w', pady=(4, 0))
 
