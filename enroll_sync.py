@@ -21,7 +21,10 @@ os.makedirs(APP, exist_ok=True)
 CFG_FILE, SNAP_FILE, LIST_FILE = os.path.join(APP, 'config.json'), os.path.join(APP, 'snapshot.json'), os.path.join(APP, 'employee_list.dat')
 BULK_LIMIT = 20                                   # more deletions than this in one cycle are skipped unless "Allow bulk delete" is ticked
 q, STOP = queue.Queue(), threading.Event()
-def log(msg): q.put(msg)
+BEAT, ABANDONED = {'*': time.time()}, set()        # key (machine ip or '*') -> time of the last sign of life;  threads that were given up on
+
+
+def log(msg): BEAT['*'] = time.time(); q.put(msg)
 
 
 # ---------------------------------------------------------------- password
@@ -1170,6 +1173,44 @@ def load_cached_list():
 FACE_INDEX = 50                                   # ZKTeco SDK: face template slot used by the UFace / iFace models
 
 
+class _Beat:
+    """Wraps the SDK object: every call is a sign of life, and a thread that was given up on can not touch a machine any more."""
+    def __init__(self, z, ip): object.__setattr__(self, '_z', z); object.__setattr__(self, '_ip', ip)
+
+    def __setattr__(self, name, value): setattr(self._z, name, value)
+
+    def __getattr__(self, name):
+        a = getattr(self._z, name)
+        if not callable(a): return a
+
+        def call(*args):
+            if threading.get_ident() in ABANDONED: raise RuntimeError('the sync gave up on this machine')
+            BEAT[self._ip] = BEAT['*'] = time.time()
+            try: return a(*args)
+            finally: BEAT[self._ip] = BEAT['*'] = time.time()
+        return call
+
+
+def run_guarded(fn, key, what, stall=300, total=2400):
+    """Run fn() in its own thread. A machine that hangs (the SDK has no time-out of its own) must never stop the whole sync:
+    no sign of life for `stall` seconds, or more than `total` seconds in all = give up on it (TimeoutError) and go on with the next one."""
+    out, t0 = {}, time.time()
+    BEAT[key] = t0
+
+    def work():
+        try: out['r'] = fn()
+        except BaseException as e: out['e'] = e
+        finally: ABANDONED.discard(threading.get_ident())
+    t = threading.Thread(target=work, daemon=True); t.start()
+    while t.is_alive():
+        t.join(5)
+        if t.is_alive() and (time.time() - BEAT.get(key, t0) > stall or time.time() - t0 > total):
+            ABANDONED.add(t.ident)
+            raise TimeoutError(f'{what} did not answer for {int(min(time.time() - BEAT.get(key, t0), time.time() - t0)) // 60} minutes - skipped, it is tried again in the next sync')
+    if 'e' in out: raise out['e']
+    return out.get('r')
+
+
 CARD_DIAG = set()
 CARD_SEEN, CARD_LOGGED = {}, {}                       # (machine ip, user id) -> time the card was last looked for the second way;  ip -> number of cards seen (logged when it changes)
 
@@ -1177,11 +1218,14 @@ CARD_SEEN, CARD_LOGGED = {}, {}                       # (machine ip, user id) ->
 class Dev:
     """One machine through the ZKTeco SDK (COM object zkemkeeper.ZKEM)."""
     def __init__(self, ip, port, key):
+        try: socket.create_connection((ip, int(port)), timeout=5).close()          # a machine that is switched off / not on the network: no waiting in the SDK
+        except OSError as e: raise RuntimeError(f'the machine does not answer on port {port} ({e})')
         import pythoncom
         pythoncom.CoInitialize(); self._co = pythoncom; self.ip, self.card_err, self.count_err = ip, '', ''
         from win32com.client import Dispatch, gencache
-        try: self.z = gencache.EnsureDispatch('zkemkeeper.ZKEM')
-        except Exception: self.z = Dispatch('zkemkeeper.ZKEM')
+        try: z = gencache.EnsureDispatch('zkemkeeper.ZKEM')
+        except Exception: z = Dispatch('zkemkeeper.ZKEM')
+        self.z = _Beat(z, ip)
         if key: self.z.SetCommPassword(int(key))
         if not self.z.Connect_Net(ip, int(port)): raise RuntimeError('cannot connect (check IP / Comm Key / SDK)')
 
@@ -1458,7 +1502,7 @@ def run_cycle(cfg, targets, allow_bulk, force=False, leavers=frozenset(), full_s
                     log(f'{name} {ip}: {len(removed)} deletions skipped (more than {BULK_LIMIT}). Tick "Allow bulk delete" if this is intended.')
                     removed, keep = set(), prev
             try:
-                r = sync_target(name, ip, cfg, copy, tmpl, removed, leavers, allow_bulk, purge or force, full_scan and not did_full, manual=frozenset(norm(x) for x in pend.get(ip, [])))
+                r = run_guarded(lambda: sync_target(name, ip, cfg, copy, tmpl, removed, leavers, allow_bulk, purge or force, full_scan and not did_full, manual=frozenset(norm(x) for x in pend.get(ip, []))), ip, f'{name} {ip}')
                 if pend.get(ip): pending_clear(ip, pend[ip])
                 did_full = did_full or full_scan
                 results[name] = r
@@ -1513,13 +1557,16 @@ def collect_logs_only(cfg):
         if STOP.is_set(): break
         name, ip = m['name'], m['ip']
         try:
-            d = Dev(ip, cfg['port'], cfg['comm_key'])
-            try:
-                recs = d.logs(); new = save_punches([(ts, ts[:10], uid, uid, name, ip, VERIFY_NAME.get(vm, f'Mode {vm}'), io) for uid, ts, vm, io in recs]) if recs else 0
-                c = d.counts()
-                if c.get('logs') is None and recs: c['logs'] = len(recs)
-                MINFO[ip] = dict(c, time=time.time())
-            finally: d.close()
+            def one(name=name, ip=ip):
+                d = Dev(ip, cfg['port'], cfg['comm_key'])
+                try:
+                    recs = d.logs(); new = save_punches([(ts, ts[:10], uid, uid, name, ip, VERIFY_NAME.get(vm, f'Mode {vm}'), io) for uid, ts, vm, io in recs]) if recs else 0
+                    c = d.counts()
+                    if c.get('logs') is None and recs: c['logs'] = len(recs)
+                    MINFO[ip] = dict(c, time=time.time())
+                    return new
+                finally: d.close()
+            new = run_guarded(one, ip, f'{name} {ip}')
             set_last(ip, f'punch logs only: +{new}  ({datetime.now():%H:%M})')
             if new: log(f'{name} {ip}: +{new} punch logs')
         except Exception as e: set_last(ip, f'FAILED ({e})'); log(f'{name} {ip}: punch logs FAILED ({e})')
@@ -1549,11 +1596,23 @@ def delete_now(ids, tg, what=None, mark=True):
     A copy always stays in the backup. A machine that cannot be reached is remembered (whole-user deletion) and the sync deletes there as soon as it is back. -> lines."""
     want, lines = {norm(i) for i in ids}, []
     for name, ip in tg:
+        try: lines += run_guarded(lambda: _delete_on(name, ip, ids, want, what, mark), ip, f'{name} {ip}')
+        except Exception as e:
+            if what is None: pending_add(ip, ids); lines.append(f'{name} {ip}: FAILED ({e}) - the sync will try again')
+            else: lines.append(f'{name} {ip}: FAILED ({e}) - nothing more was done there')
+    flush_events()
+    return lines
+
+
+def _delete_on(name, ip, ids, want, what, mark):
+    """One machine of delete_now (runs in its own thread, see run_guarded). -> lines"""
+    lines = []
+    if True:
         try: d = Dev(ip, cfg['port'], cfg['comm_key'])
         except Exception as e:
             if what is None: pending_add(ip, ids); lines.append(f'{name} {ip}: NOT reachable ({e}) - will be deleted there as soon as it is reachable')
             else: lines.append(f'{name} {ip}: NOT reachable ({e}) - nothing was changed there')
-            continue
+            return lines
         try:
             hit, miss = 0, []
             try:
@@ -1590,7 +1649,6 @@ def delete_now(ids, tg, what=None, mark=True):
             if what is None: pending_add(ip, ids); lines.append(f'{name} {ip}: FAILED ({e}) - the sync will try again')
             else: lines.append(f'{name} {ip}: FAILED ({e})')
         finally: d.close()
-    flush_events()
     return lines
 
 
@@ -2046,13 +2104,15 @@ def refresh_counts():
         try:
             for m in [x for x in cfg['machines'] if x['ip']]:
                 try:
-                    d = Dev(m['ip'], cfg['port'], cfg['comm_key'])
-                    try:
-                        c = d.counts()
-                        if c.get('users') is None: c['users'] = len(d.users())
-                        if c.get('logs') is None: c['logs'] = len(d.logs())
-                        MINFO[m['ip']] = dict(c, time=time.time())
-                    finally: d.close()
+                    def one(m=m):
+                        d = Dev(m['ip'], cfg['port'], cfg['comm_key'])
+                        try:
+                            c = d.counts()
+                            if c.get('users') is None: c['users'] = len(d.users())
+                            if c.get('logs') is None: c['logs'] = len(d.logs())
+                            MINFO[m['ip']] = dict(c, time=time.time())
+                        finally: d.close()
+                    run_guarded(one, m['ip'], f'{m["name"]} {m["ip"]}')
                 except Exception as e: log(f'{m["name"]} {m["ip"]}: counts failed ({e})')
         finally: busy.release()
     threading.Thread(target=work, daemon=True).start()
@@ -2141,6 +2201,12 @@ def save():
 
 def cycle(force=False, list_now=False, full=False):
     if not busy.acquire(blocking=False): log('A sync is already running.'); return
+    try: run_guarded(lambda: cycle_body(force, list_now, full), '*', 'The sync', stall=1500, total=8 * 3600)
+    except Exception as e: log(f'Error: {e} - the next sync starts on time')
+    finally: busy.release()
+
+
+def cycle_body(force=False, list_now=False, full=False):
     try:
         if cfg['list_url'].strip() and (list_now or time.time() >= LIST['next']): refresh_list(cfg, manual=list_now)          # the employee list is refreshed on its own timer
         due = time.time() - float(cfg.get('last_full') or 0) > float(cfg['scan_hours']) * 3600
@@ -2148,7 +2214,6 @@ def cycle(force=False, list_now=False, full=False):
             if cfg['enroller'] and targets() and run_cycle(cfg, targets(), cfg['bulk'], force, leavers_now(cfg), full or due): cfg['last_full'] = time.time(); save_json(CFG_FILE, cfg)
         finally: collect_logs_only(cfg)                                       # machines that are only used for the punch logs
     except Exception as e: log(f'Error: {e}')
-    finally: busy.release()
 
 
 def sync_now(force=False, full=False):
