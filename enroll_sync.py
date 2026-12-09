@@ -1376,7 +1376,23 @@ def status_loop():
         time.sleep(15)
 
 
-def set_last(ip, text): MSTAT.setdefault(ip, {'online': None, 'last': ''})['last'] = text
+def set_last(ip, text):
+    m = MSTAT.setdefault(ip, {'online': None, 'last': ''})
+    m['last'] = re.sub(r'\s*\(\d\d:\d\d\)\s*$', '', text); m['t'] = time.time()          # the time is added here, whatever the message is
+
+
+def when_txt(t):
+    """12:10 for today, 08 Dec 22:50 for an earlier day."""
+    d = datetime.fromtimestamp(t)
+    return f'{d:%H:%M}' if d.date() == date.today() else f'{d:%d %b %H:%M}'
+
+
+def last_txt(ip):
+    m = MSTAT.get(ip) or {}
+    return f'{when_txt(m["t"])}   {m["last"]}' if m.get('last') and m.get('t') else m.get('last', '')
+
+
+SYNC = {'start': 0.0, 'end': 0.0, 'running': False}                  # the whole sync: when it started / ended last
 
 
 # ---------------------------------------------------------------- sync engine
@@ -2002,6 +2018,8 @@ for _k in ('<Control-Tab>', '<Control-Shift-Tab>', '<Control-ISO_Left_Tab>', '<C
     except tk.TclError: pass   # ISO_Left_Tab sirf Linux/X11 par hota hai
 # buttons of the Connectivity tab stay visible at the bottom of the tab; everything above them scrolls
 bt = tk.Frame(tab_conn, bg='#f6f6f6', highlightthickness=1, highlightbackground=LINE); bt.pack(side='bottom', fill='x')
+sync_info = tk.StringVar()
+tk.Label(tab_conn, textvariable=sync_info, bg='white', fg=INK, font=('Segoe UI', 10, 'bold'), anchor='w', padx=14, pady=5).pack(side='bottom', fill='x')
 ttk.Button(bt, text='Save + Start auto sync', style='Primary.TButton', command=lambda: guarded(start_auto, 'Save and start the auto sync')).pack(side='left', padx=(12, 0), pady=8)
 ttk.Button(bt, text='Sync now', command=lambda: guarded(sync_now, 'Sync now')).pack(side='left', padx=8, pady=8)
 ttk.Button(bt, text='Stop', command=lambda: stop_sync()).pack(side='left', pady=8)
@@ -2238,9 +2256,14 @@ def save():
 
 def cycle(force=False, list_now=False, full=False):
     if not busy.acquire(blocking=False): log('A sync is already running.'); return
+    SYNC['start'], SYNC['running'] = time.time(), True
     try: run_guarded(lambda: cycle_body(force, list_now, full), '*', 'The sync', stall=1500, total=8 * 3600)
     except Exception as e: log(f'Error: {e} - the next sync starts on time')
-    finally: busy.release()
+    finally:
+        SYNC['end'], SYNC['running'] = time.time(), False; cfg['last_sync'] = SYNC['end']
+        try: save_json(CFG_FILE, cfg)
+        except Exception: pass
+        busy.release()
 
 
 def cycle_body(force=False, list_now=False, full=False):
@@ -2649,12 +2672,18 @@ def poll():
     if EDIT['on'] and time.time() > EDIT['until']: set_lock(True)
     tick[0] += 1
     WATCH[:] = [enr.get().strip()] + [r['ip'].get().strip() for r in mrows]
-    t, c = conn_text(enr.get().strip()); enr_st.config(text=t, fg=c); enr_last.config(text=(MSTAT.get(enr.get().strip()) or {}).get('last', ''))
+    t, c = conn_text(enr.get().strip()); enr_st.config(text=t, fg=c); enr_last.config(text=last_txt(enr.get().strip()))
     ev_ = info_vals(enr.get().strip()); enr_info.config(text=f'UserCount {ev_[0]}   |   Fp Count {ev_[1]}   |   Fc Count {ev_[2]}   |   Log Count {ev_[3]}' if enr.get().strip() in MINFO else '')
     for r in mrows:
-        ip = r['ip'].get().strip(); t, c = conn_text(ip); r['st'].config(text=t, fg=c); r['last'].config(text=(MSTAT.get(ip) or {}).get('last', ''))
+        ip = r['ip'].get().strip(); t, c = conn_text(ip); r['st'].config(text=t, fg=c); r['last'].config(text=last_txt(ip))
         for lb_, v_ in zip(r['cnt'], info_vals(ip)): lb_.config(text=v_)
     run = bool(auto_t[0] and auto_t[0].is_alive() and not STOP.is_set())
+    last_end = SYNC['end'] or float(cfg.get('last_sync') or 0)
+    parts = [f'Sync running since {when_txt(SYNC["start"])}' if SYNC['running'] else ('Last sync finished: ' + (when_txt(last_end) if last_end else 'not yet'))]
+    if last_end and SYNC['running']: parts.append(f'previous: {when_txt(last_end)}')
+    if run and not SYNC['running'] and last_end: parts.append(f'Next sync: {when_txt(last_end + float(cfg["interval"]))}  (every {int(cfg["interval"])} s)')
+    elif not run: parts.append('Auto sync is stopped')
+    sync_info.set('   |   '.join(parts))
     pill.config(text='\u25cf  RUNNING' if run else '\u25cf  STOPPED', bg=RED if run else '#eeeeee', fg='white' if run else INK)
     list_status.set(f'{LIST["result"]}\nLast update: {LIST["time"]}' + (f'   |   next download {datetime.fromtimestamp(LIST["next"]):%H:%M}' if LIST['next'] > time.time() else '') + f'   |   {LIST["cols"] or "columns not detected yet"}'
                     + (f'\nRegister saved: {REG["file"]}' if REG['file'] else ''))
