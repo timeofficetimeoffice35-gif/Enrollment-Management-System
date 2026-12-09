@@ -21,7 +21,7 @@ os.makedirs(APP, exist_ok=True)
 CFG_FILE, SNAP_FILE, LIST_FILE = os.path.join(APP, 'config.json'), os.path.join(APP, 'snapshot.json'), os.path.join(APP, 'employee_list.dat')
 BULK_LIMIT = 20                                   # more deletions than this in one cycle are skipped unless "Allow bulk delete" is ticked
 q, STOP = queue.Queue(), threading.Event()
-BEAT, ABANDONED = {'*': time.time()}, set()        # key (machine ip or '*') -> time of the last sign of life;  threads that were given up on
+BEAT, ABANDONED, ACTIVE, SCAN_T, REFRESH_T = {'*': time.time()}, set(), {}, [None], [None]        # key (machine ip or '*') -> time of the last sign of life;  threads that were given up on
 
 
 def log(msg): BEAT['*'] = time.time(); q.put(msg)
@@ -1173,6 +1173,10 @@ def load_cached_list():
 FACE_INDEX = 50                                   # ZKTeco SDK: face template slot used by the UFace / iFace models
 
 
+class _Abandoned(BaseException):
+    """Raised inside a thread that the sync gave up on - it ends quietly instead of going on with the machine."""
+
+
 class _Beat:
     """Wraps the SDK object: every call is a sign of life, and a thread that was given up on can not touch a machine any more."""
     def __init__(self, z, ip): object.__setattr__(self, '_z', z); object.__setattr__(self, '_ip', ip)
@@ -1184,23 +1188,26 @@ class _Beat:
         if not callable(a): return a
 
         def call(*args):
-            if threading.get_ident() in ABANDONED: raise RuntimeError('the sync gave up on this machine')
+            if threading.get_ident() in ABANDONED: raise _Abandoned('the sync gave up on this machine')
             BEAT[self._ip] = BEAT['*'] = time.time()
             try: return a(*args)
             finally: BEAT[self._ip] = BEAT['*'] = time.time()
         return call
 
 
-def run_guarded(fn, key, what, stall=300, total=2400):
+def run_guarded(fn, key, what, stall=300, total=4 * 3600):
     """Run fn() in its own thread. A machine that hangs (the SDK has no time-out of its own) must never stop the whole sync:
     no sign of life for `stall` seconds, or more than `total` seconds in all = give up on it (TimeoutError) and go on with the next one."""
     out, t0 = {}, time.time()
     BEAT[key] = t0
+    if key != '*': ACTIVE[key] = ACTIVE.get(key, 0) + 1                            # this machine is in use
 
     def work():
         try: out['r'] = fn()
         except BaseException as e: out['e'] = e
-        finally: ABANDONED.discard(threading.get_ident())
+        finally:
+            ABANDONED.discard(threading.get_ident())
+            if key != '*': ACTIVE[key] = max(0, ACTIVE.get(key, 1) - 1)
     t = threading.Thread(target=work, daemon=True); t.start()
     while t.is_alive():
         t.join(5)
@@ -1373,17 +1380,47 @@ def set_last(ip, text): MSTAT.setdefault(ip, {'online': None, 'last': ''})['last
 
 
 # ---------------------------------------------------------------- sync engine
-def backup_scan(d, name, users, full):
+def backup_scan(d, name, users, full, ip=None):
     """Back up what is on this machine: users the backup does not know yet (or everybody when `full`). Runs while the machine is enabled again."""
     known, new = backup_ids(), 0
-    for u in users:
+    todo = [u for u in users if full or u['id'] not in known]
+    for i, u in enumerate(todo):
         if STOP.is_set(): break
-        if not full and u['id'] in known: continue
+        if ip and len(todo) > 100 and i % 100 == 0:                                   # a long scan must not look like a hang
+            set_last(ip, f'backup scan {i:,} / {len(todo):,}')
+            if i and i % 1000 == 0: log(f'{name}: backup scan {i:,} of {len(todo):,} users')
         try:
             if save_backup(u, d.templates(u['id']), name) == 'new': new += 1
         except Exception as e:
             log(f'{name}: backup of ID {u["id"]} failed ({e})')
     return new
+
+
+def full_backup_scan(cfg, targets):
+    """The slow part (every user of ONE machine: fingerprints, face, card -> backup). Runs in the background, so the sync and the other buttons are never held up."""
+    ok = False
+    try:
+        for name, ip in targets:
+            if STOP.is_set(): break
+
+            def one(name=name, ip=ip):
+                d = Dev(ip, cfg['port'], cfg['comm_key'])
+                try: return backup_scan(d, name, d.users(), True, ip)
+                finally: d.close()
+            try:
+                n = run_guarded(one, ip, f'{name} {ip}', total=8 * 3600)
+                log(f'{name} {ip}: full backup scan finished ({n} new)'); set_last(ip, f'full backup scan finished  ({datetime.now():%H:%M})'); ok = not STOP.is_set(); break
+            except Exception as e: log(f'{name} {ip}: full backup scan FAILED ({e})'); set_last(ip, f'backup scan FAILED ({e})')
+    finally:
+        cfg['last_full'] = time.time() if ok else 0                               # not finished = tried again in the next sync
+        save_json(CFG_FILE, cfg)
+
+
+def start_full_scan(cfg, targets):
+    if SCAN_T[0] and SCAN_T[0].is_alive() or not targets: return False
+    log('Full backup scan started in the background (all users of one machine)')
+    SCAN_T[0] = threading.Thread(target=full_backup_scan, args=(cfg, list(targets)), daemon=True); SCAN_T[0].start()
+    return True
 
 
 def sync_target(name, ip, cfg, users, tmpl, removed=frozenset(), leavers=frozenset(), allow_bulk=False, push_all=False, full_scan=False, manual=frozenset()):
@@ -1494,6 +1531,7 @@ def run_cycle(cfg, targets, allow_bulk, force=False, leavers=frozenset(), full_s
         results, failed = {}, []
         for name, ip in targets:
             if STOP.is_set(): break
+            if ACTIVE.get(ip): failed.append(name); set_last(ip, 'busy (backup scan) - synced next time'); log(f'{name} {ip}: busy with the backup scan - synced in the next round'); continue
             removed, keep = set(), None
             if not purge:                                                 # mirror mode: a user deleted on the Enroller is deleted on the machines too
                 prev = set(snap.get(ip, []))
@@ -1502,9 +1540,8 @@ def run_cycle(cfg, targets, allow_bulk, force=False, leavers=frozenset(), full_s
                     log(f'{name} {ip}: {len(removed)} deletions skipped (more than {BULK_LIMIT}). Tick "Allow bulk delete" if this is intended.')
                     removed, keep = set(), prev
             try:
-                r = run_guarded(lambda: sync_target(name, ip, cfg, copy, tmpl, removed, leavers, allow_bulk, purge or force, full_scan and not did_full, manual=frozenset(norm(x) for x in pend.get(ip, []))), ip, f'{name} {ip}')
+                r = run_guarded(lambda: sync_target(name, ip, cfg, copy, tmpl, removed, leavers, allow_bulk, purge or force, False, manual=frozenset(norm(x) for x in pend.get(ip, []))), ip, f'{name} {ip}')
                 if pend.get(ip): pending_clear(ip, pend[ip])
-                did_full = did_full or full_scan
                 results[name] = r
                 if not purge:
                     snap[ip] = sorted(keep | ids) if keep else sorted(ids); save_json(SNAP_FILE, snap)
@@ -1544,6 +1581,7 @@ def run_cycle(cfg, targets, allow_bulk, force=False, leavers=frozenset(), full_s
                     log(f'Enroller clean-up: FAILED ({e})')
     finally:
         src.close(); flush_events()
+    if full_scan and not STOP.is_set(): did_full = start_full_scan(cfg, targets)
     return did_full
 
 
@@ -2097,25 +2135,24 @@ def targets(): return [(m['name'], m['ip']) for m in cfg['machines'] if m['on'] 
 
 
 def refresh_counts():
-    """Ask every machine for UserCount / Fp Count / Fc Count / Log Count now."""
-    if not busy.acquire(blocking=False): messagebox.showinfo('Machines', 'A sync is running - the numbers are updated at the end of every sync.'); return
+    """Ask every machine for UserCount / Fp Count / Fc Count / Log Count now. Does not wait for a running sync: machines that are in use at this moment keep their old numbers."""
+    if REFRESH_T[0] and REFRESH_T[0].is_alive(): messagebox.showinfo('Machines', 'The counts are being read right now.'); return
 
     def work():
-        try:
-            for m in [x for x in cfg['machines'] if x['ip']]:
-                try:
-                    def one(m=m):
-                        d = Dev(m['ip'], cfg['port'], cfg['comm_key'])
-                        try:
-                            c = d.counts()
-                            if c.get('users') is None: c['users'] = len(d.users())
-                            if c.get('logs') is None: c['logs'] = len(d.logs())
-                            MINFO[m['ip']] = dict(c, time=time.time())
-                        finally: d.close()
-                    run_guarded(one, m['ip'], f'{m["name"]} {m["ip"]}')
-                except Exception as e: log(f'{m["name"]} {m["ip"]}: counts failed ({e})')
-        finally: busy.release()
-    threading.Thread(target=work, daemon=True).start()
+        for m in [x for x in cfg['machines'] if x['ip']]:
+            if ACTIVE.get(m['ip']): continue                                      # the sync is working on this machine (it updates the numbers itself)
+            try:
+                def one(m=m):
+                    d = Dev(m['ip'], cfg['port'], cfg['comm_key'])
+                    try:
+                        c = d.counts()
+                        if c.get('users') is None: c['users'] = len(d.users())
+                        if c.get('logs') is None: c['logs'] = len(d.logs())
+                        MINFO[m['ip']] = dict(c, time=time.time())
+                    finally: d.close()
+                run_guarded(one, m['ip'], f'{m["name"]} {m["ip"]}')
+            except Exception as e: log(f'{m["name"]} {m["ip"]}: counts failed ({e})')
+    REFRESH_T[0] = threading.Thread(target=work, daemon=True); REFRESH_T[0].start()
 
 
 def del_choices():
